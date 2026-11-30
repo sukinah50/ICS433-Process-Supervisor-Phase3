@@ -43,16 +43,16 @@ int load_config(const char *filename)
 
     proc_count = 0;      /* start with an empty table */
     while (fgets(line, sizeof line, fp) != NULL) {
-        char name[MAX_NAME];
+        char name[MAX_NAME];            // box hold the name of the process
         int max, delay, pos = 0;   /* pos = how many characters sscanf consumed */
-        char *cmd, *start = line;
+        char *cmd, *start = line;  //
         size_t len;
         Process *p;
 
         line_no++;
 
         /* remove trailing newline, carriage return (Windows) and spaces */
-        len = strlen(line);
+        len = strlen(line);  /// the length of the line read from the config file
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
                            line[len - 1] == ' '  || line[len - 1] == '\t'))
             line[--len] = '\0';
@@ -75,22 +75,22 @@ int load_config(const char *filename)
         cmd = start + pos;      /* everything after the 3 fields = the command line */
 
         /* ---- validation: reject bad values with a clear message ---- */
-        if (max < 0 || delay < 0) {
+        if (max < 0 || delay < 0) { //negative numbers are not allowed for max_restarts and delay   
             log_msg("ERROR: %s line %d: negative numbers are not allowed", filename, line_no);
             fclose(fp);
             return -1;
         }
-        if (*cmd == '\0') {
+        if (*cmd == '\0') {     // no command given
             log_msg("ERROR: %s line %d: missing command", filename, line_no);
             fclose(fp);
             return -1;
         }
-        if (strlen(cmd) >= MAX_COMMAND) {
+        if (strlen(cmd) >= MAX_COMMAND) {         // command too long for the buffer
             log_msg("ERROR: %s line %d: command too long", filename, line_no);
             fclose(fp);
             return -1;
         }
-        if (proc_count >= MAX_PROCESSES) {
+        if (proc_count >= MAX_PROCESSES) {         // too many processes defined in the config file
             log_msg("ERROR: %s line %d: more than %d processes", filename, line_no,
                     MAX_PROCESSES);
             fclose(fp);
