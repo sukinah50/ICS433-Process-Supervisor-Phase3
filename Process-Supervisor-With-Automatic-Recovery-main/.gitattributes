@@ -1,0 +1,2 @@
+# Force Linux line endings (prevents \r problems when editing on Windows)
+* text=auto eol=lf

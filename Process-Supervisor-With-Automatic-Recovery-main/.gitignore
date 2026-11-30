@@ -1,0 +1,6 @@
+bin/
+build/
+logs/
+*.o
+.vscode/
+*.zip
