@@ -1,277 +1,213 @@
-/*
- * main.c - Program entry point, main loop, status display and shutdown.
- * Owner: Lena (integration)
+/* main.c - The start of the program, the main loop, the status table
+ *          and the clean shutdown.   Owner: Lena
  *
- * ROLE IN THE SYSTEM
- *   main() is the "conductor". It initialises everything, then runs ONE loop
- *   that repeatedly asks the other files to do their job.
- *
- * Contents:
- *   Part 1: status display  (SIGUSR1 -> print_status)
- *   Part 2: graceful shutdown (SIGINT / SIGTERM -> shutdown_all)
- *   Part 3: globals + main() with the main loop
- * 
+ * main() is the "conductor": it sets everything up, then runs ONE loop
+ * that, about once a second, asks the other files to do their job:
+ *     collect dead children -> kill frozen ones -> restart waiting ones
+ *     -> print the table if asked
+ * Ctrl+C ends the loop, and shutdown_all() stops every child cleanly.
  */
 #include <stdio.h>
 #include <unistd.h>      /* getpid, sleep */
 #include <signal.h>
-#include <sys/wait.h>    /* waitpid */
+#include <sys/wait.h>    /* waitpid       */
 #include <time.h>
-#include <semaphore.h>   /* sem_init, sem_destroy */
+#include <pthread.h>     /* pthread_join  */
 
 #include "supervisor.h"
 
-/* ======================================================================
- * Part 1: status display (SIGUSR1)
+/* ---- The shared globals (declared 'extern' in supervisor.h) ----
+ * They are CREATED here, once. The other files only use them. */
+Process procs[MAX_PROCESSES];   /* the process table        */
+int     proc_count = 0;         /* how many rows are used   */
+
+volatile sig_atomic_t child_exited       = 0;   /* SIGCHLD          */
+volatile sig_atomic_t shutdown_requested = 0;   /* SIGINT / SIGTERM */
+volatile sig_atomic_t status_requested   = 0;   /* SIGUSR1          */
+static volatile sig_atomic_t shutdown_signal = 0;  /* 2 = Ctrl+C, 15 = kill */
+
+FILE  *log_file = NULL;   /* logs/supervisor.log                    */
+sem_t  log_sem;           /* one thread at a time writes a log line */
+sem_t  health_sem;        /* protects last_seen (see health.c)      */
+
+/* Names of the states, in the same order as the enum in supervisor.h,
+ * so state_names[STATE_RUNNING] is "RUNNING". */
+static const char *state_names[] = { "RUNNING", "WAITING", "EXITED", "FAILED", "STOPPED" };
+
+/*
+ * The ONE signal handler for all 4 signals we use.
+ * A handler can interrupt the program at ANY moment, so it must do almost
+ * nothing: it only sets a flag. The main loop sees the flag and does the work.
+ * (No printf, log_msg or waitpid in here - they are not safe in a handler.)
+ */
+static void on_signal(int sig)
+{
+    if (sig == SIGCHLD)                 /* a child ended          */
+        child_exited = 1;
+    else if (sig == SIGUSR1)            /* "kill -USR1 <pid>"     */
+        status_requested = 1;
+    else {                              /* SIGINT (Ctrl+C) or SIGTERM */
+        shutdown_signal    = sig;
+        shutdown_requested = 1;
+    }
+}
+
+/*
+ * Prints the status table (screen only; the log file has every event anyway):
  *
- * "kill -USR1 <supervisor pid>" asks the running supervisor to print its table.
- * Same pattern as everywhere else: handler sets a flag, main loop prints.
- * ====================================================================== */
-
-/* SIGUSR1 handler: ONLY sets the flag; the main loop prints the table. */
-static void on_sigusr1(int sig)  
-{
-    (void)sig;
-    status_requested = 1;
-}
-
-void setup_status_signal(void)
-{
-    signal(SIGUSR1, on_sigusr1);   //if SIGUSR1 up , run on_sigur1 function 
-}
-
-/* Prints one row per process: name, pid, state, restarts, last exit, uptime.
- * Written to the screen only (the log file already has every event). */
+ *   NAME       PID     STATE     RESTARTS  LAST EXIT   UPTIME
+ *   worker     1234    RUNNING   0/3       -           12s
+ *
+ * %-10s = text, left-aligned, padded with spaces to 10 characters.
+ */
 void print_status(void)
 {
-    time_t now = time(NULL);      /* reference time for the uptime calculation */
+    time_t now = time(NULL);
     int i;
 
-    /* header row; %-10s = left-aligned text padded to 10 characters */
     printf("\n%-10s %-7s %-9s %-9s %-11s %s\n",
            "NAME", "PID", "STATE", "RESTARTS", "LAST EXIT", "UPTIME");
     printf("---------------------------------------------------------\n");
 
     for (i = 0; i < proc_count; i++) {
         Process *p = &procs[i];
-        char pid_s[16], restarts[16], last_exit[16], uptime[16];
+        char pid_s[16] = "-", restarts[16], last_exit[16] = "-", uptime[16] = "-";
 
-        /* PID column: real pid if a child is running, "-" otherwise */
-        if (p->pid > 0)
+        if (p->pid > 0)                     /* a child is running */
             snprintf(pid_s, sizeof pid_s, "%d", (int)p->pid);
-        else
-            snprintf(pid_s, sizeof pid_s, "-");
 
-        /* RESTARTS column: used / allowed, e.g. "1/3" */
         snprintf(restarts, sizeof restarts, "%d/%d", p->restart_count, p->max_restarts);
 
-        /* LAST EXIT column: "signal N" for a crash, "code N" for an exit, "-" if none yet */
-        if (p->exit_signal > 0)
+        if (p->exit_signal > 0)             /* last end was a signal */
             snprintf(last_exit, sizeof last_exit, "signal %d", p->exit_signal);
-        else if (p->exit_code >= 0)
+        else if (p->exit_code >= 0)         /* last end was an exit code */
             snprintf(last_exit, sizeof last_exit, "code %d", p->exit_code);
-        else
-            snprintf(last_exit, sizeof last_exit, "-");
 
-        /* UPTIME column: seconds since the current child started (RUNNING only) */
-        if (p->state == STATE_RUNNING)
+        if (p->state == STATE_RUNNING)      /* seconds since it started */
             snprintf(uptime, sizeof uptime, "%lds", (long)(now - p->start_time));
-        else
-            snprintf(uptime, sizeof uptime, "-");
 
         printf("%-10s %-7s %-9s %-9s %-11s %s\n",
-               p->name, pid_s, state_name(p->state), restarts, last_exit, uptime);
+               p->name, pid_s, state_names[p->state], restarts, last_exit, uptime);
     }
     printf("\n");
     fflush(stdout);
 }
 
-/* ======================================================================
- * Part 2: graceful shutdown (SIGINT / SIGTERM)
- *
- * Ctrl+C sends SIGINT. The handler only sets a flag; main() leaves its loop and
- * calls shutdown_all(), which stops every child politely, then forcefully if
- * needed, and reaps them all so no zombies are left.
-
- ask everyone to stop, wait up to 3 seconds,
-  force-stop anyone left, and collect every one of them, 
-  so no programs or zombies stay behind.
- * ====================================================================== */
-
-/* Signal number that caused the shutdown (for the log line). */
-static volatile sig_atomic_t shutdown_signal = 0;
-
-/* SIGINT / SIGTERM handler: ONLY sets flags; the main loop then exits. */
-static void on_shutdown(int sig)
-{
-    shutdown_signal    = sig;     /* remember 2 (Ctrl+C) or 15 (kill) */
-    shutdown_requested = 1;       /* main loop condition becomes false */
-}
-
-/* Registers the same handler for both Ctrl+C and "kill <pid>". */
-void setup_shutdown_signals(void)
-{
-    signal(SIGINT, on_shutdown);
-    signal(SIGTERM, on_shutdown);
-}
-
-/* Number of children that are still alive (pid > 0). */
-static int alive_count(void)
-{
-    int i, n = 0;
-    for (i = 0; i < proc_count; i++)
-        if (procs[i].pid > 0)     /* pid 0 means "no child running" */
-            n++;
-    return n;
-}
-
-/* Reaps every child that has already ended, without blocking.
- * Marks each one STOPPED. Does NOT call handle_exit, so nothing restarts. */
-static void reap_stopped(void)
-{
-    int status;
-    pid_t pid;
-
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) { // has any program stopped?
-        Process *p = find_by_pid(pid);
-        if (p != NULL) { // null mean not belong to us 
-            wait_reader(p);             /* Phase 3: its reader thread ends too, wait for the helper thread to finish */
-            p->state = STATE_STOPPED;   /* only Lena sets STOPPED (field ownership) */
-            p->pid   = 0; // not running
-        }
-    }
-}
-
-//How it differs from reap_children(): 
-// reap_children() calls handle_exit(), which can restart the program. reap_stopped() doesn't,
-//  because during shutdown we never restart. We just mark everything STOPPED.
-
-/* SIGTERM to all children, wait up to SHUTDOWN_WAIT seconds,
- * SIGKILL any left, reap everything -> no children and no zombies left. */
+/*
+ * Stops every child cleanly, in 4 steps, so no program and no zombie is left:
+ *   1. WAITING programs will never restart now -> STOPPED
+ *   2. ask every child politely to stop (SIGTERM; it can clean up first)
+ *   3. give them up to SHUTDOWN_WAIT seconds, collecting the ones that end
+ *   4. force-kill anyone still alive (SIGKILL cannot be ignored) and collect it
+ */
 void shutdown_all(void)
 {
-    int i;
     time_t deadline;
+    int i, alive;
 
     log_msg("SHUTDOWN requested (signal %d)", (int)shutdown_signal);
 
-    /* 1. Waiting processes will never be restarted now.
-     *    (They have no running child, so there is nothing to signal.) */
+    /* 1. Waiting programs have no child to stop; just mark them STOPPED */
     for (i = 0; i < proc_count; i++)
         if (procs[i].state == STATE_WAITING)
             procs[i].state = STATE_STOPPED;
 
-    /* 2. Every child gets a polite SIGTERM. (A child that already died from
-     *    Ctrl+C is still a zombie until we reap it; kill() on it is harmless.) */
+    /* 2. Polite request: SIGTERM to every running child */
     for (i = 0; i < proc_count; i++) {
-        Process *p = &procs[i];
-        if (p->pid > 0) { // running only
-            log_msg("STOP %s pid=%d", p->name, (int)p->pid);
-            kill(p->pid, SIGTERM);    /* ask it to terminate (it may clean up first) */
+        if (procs[i].pid > 0) {
+            log_msg("STOP %s pid=%d", procs[i].name, (int)procs[i].pid);
+            kill(procs[i].pid, SIGTERM);
         }
     }
 
-    /* 3. Give them up to SHUTDOWN_WAIT seconds to end; leave early once all are gone.
-     *    Phase 3 fix: we compare with a deadline (a clock time) instead of
-     *    counting sleep(1) calls. Every child that dies sends SIGCHLD, which
-     *    cuts sleep() short, so 3 sleeps could last much less than 3 seconds. */
+    /* 3. Wait until all are gone, or SHUTDOWN_WAIT seconds have passed.
+     *    We compare with a clock time (deadline) instead of counting sleeps,
+     *    because every dying child sends SIGCHLD, which cuts sleep() short. */
     deadline = time(NULL) + SHUTDOWN_WAIT;
     while (1) {
-        reap_stopped(); // clloect dead programes and recored them as stopped 
-        if (alive_count() == 0 || time(NULL) >= deadline) // all left or 3 sec passed
+        reap_children(1);                 /* collect the ones that ended -> STOPPED */
+        for (alive = 0, i = 0; i < proc_count; i++)
+            if (procs[i].pid > 0)
+                alive++;
+        if (alive == 0 || time(NULL) >= deadline)
             break;
         sleep(1);
     }
 
-    /* 4. Force-kill anything still alive and wait for it (blocking).
-     *    SIGKILL cannot be caught or ignored, so the child is guaranteed to die. */
+    /* 4. Force: SIGKILL anyone left, and wait for it (blocking) -> no zombie */
     for (i = 0; i < proc_count; i++) {
         Process *p = &procs[i];
         if (p->pid > 0) {
             int status;
             log_msg("KILL %s pid=%d", p->name, (int)p->pid);
             kill(p->pid, SIGKILL);
-            waitpid(p->pid, &status, 0);   /* blocking wait: collect it, no zombie */
-            wait_reader(p);                /* Phase 3: its reader thread ends too */
+            waitpid(p->pid, &status, 0);
+            if (p->out_fd >= 0) {         /* its reader thread ends too */
+                pthread_join(p->reader, NULL);
+                p->out_fd = -1;
+            }
             p->state = STATE_STOPPED;
             p->pid   = 0;
         }
     }
 }
 
-/* ======================================================================
- * Part 3: globals and the main loop
- * ====================================================================== */
-
-/* ---- Global definitions (declared extern in supervisor.h) ---- */
-/* These are the ONLY places the globals are created. Every other .c file
- * just uses them through the 'extern' declarations in supervisor.h. */
-Process procs[MAX_PROCESSES];   /* the process table: one slot per supervised program */
-int     proc_count = 0;         /* how many slots are actually in use                  */
-
-/* Flags written by signal handlers, read by the main loop.
- * 'volatile sig_atomic_t' = the compiler must not cache them in a register,
- * and a read/write is guaranteed to be one uninterruptible operation. */
-volatile sig_atomic_t child_exited       = 0;   /* set by SIGCHLD handler        */
-volatile sig_atomic_t shutdown_requested = 0;   /* set by SIGINT/SIGTERM handler */
-volatile sig_atomic_t status_requested   = 0;   /* set by SIGUSR1 handler        */
-
-/* Phase 3: protects procs[i].last_seen (see health.c). */
-sem_t health_sem;
-
 int main(int argc, char *argv[])
 {
-    /* Use the config file given on the command line, else the default path. */
+    /* Config file from the command line, or the default one */
     const char *config = (argc > 1) ? argv[1] : DEFAULT_CONFIG;
 
-    /* STEP 1: open the log first, so that even config errors get logged. */
-    if (log_open(LOG_FILE) != 0)
-        return 1;                       /* cannot log -> cannot continue */
-
-    /* STEP 2: read the config file into procs[] / proc_count. */
-    if (load_config(config) != 0) {
-        log_close();
-        return 1;                       /* bad config -> exit with error status */
+    /* 1. Open the log first, so even config errors are logged.
+     *    "a" = append: old runs stay in the file. */
+    log_file = fopen(LOG_FILE, "a");
+    if (log_file == NULL) {
+        perror("log_open");               /* prints the reason, e.g. no logs/ folder */
+        return 1;
     }
-
-    /* Phase 3: create the health semaphore. 0 = shared between the threads of
-     * this process, 1 = initial value ("free"). */
+    /* Semaphores: 0 = shared between threads, 1 = start value ("free") */
+    sem_init(&log_sem, 0, 1);
     sem_init(&health_sem, 0, 1);
 
-    /* STEP 3: install the signal handlers (each handler only sets a flag). */
-    setup_child_signal();       /* Rayhanah: SIGCHLD  -> child_exited       */
-    setup_shutdown_signals();   /* Lena:     SIGINT/SIGTERM -> shutdown_requested */
-    setup_status_signal();      /* Lena:     SIGUSR1  -> status_requested   */
-
-    /* STEP 4: start every configured program and show the first status table. */
-    log_msg("Supervisor started (pid %d), %d processes", (int)getpid(), proc_count);
-    start_all();
-    print_status();
-
-    /* STEP 5: THE MAIN LOOP. Runs until Ctrl+C / SIGTERM sets the flag.
-     * Handlers never do real work; this loop does all of it, so the process
-     * table is only changed from one place. The one exception is last_seen,
-     * written by the reader threads - that is why it has a semaphore. */
-    while (!shutdown_requested) {
-        if (child_exited)
-            reap_children();                      /* detect + classify dead children */
-        check_health();                           /* Phase 3: kill children that froze */
-        check_restarts();                         /* restart WAITING ones whose delay passed */
-        if (status_requested) {
-            status_requested = 0;                 /* clear flag, then print */
-            print_status();
-        }
-        /* Sleep up to 1 s. Any signal (e.g. SIGCHLD) interrupts sleep() and
-         * wakes the loop immediately, so crashes are noticed right away. While
-         * sleeping the process uses ~0% CPU (no busy waiting). */
-        sleep(1);   /* sleeps in the kernel; any signal wakes it early */
+    /* 2. Read the config file into procs[] */
+    if (load_config(config) != 0) {
+        fclose(log_file);
+        return 1;
     }
 
-    /* STEP 6: orderly cleanup after the loop ends. */
-    shutdown_all();                 /* SIGTERM -> wait 3 s -> SIGKILL -> reap all */
-    print_status();                 /* final table: everything STOPPED/EXITED/FAILED */
+    /* 3. Every signal goes to on_signal(), which only sets a flag */
+    signal(SIGCHLD, on_signal);           /* a child ended       */
+    signal(SIGINT,  on_signal);           /* Ctrl+C              */
+    signal(SIGTERM, on_signal);           /* "kill <pid>"        */
+    signal(SIGUSR1, on_signal);           /* "kill -USR1 <pid>"  */
+
+    /* 4. Start every program and show the first table */
+    log_msg("Supervisor started (pid %d), %d processes", (int)getpid(), proc_count);
+    for (int i = 0; i < proc_count; i++)
+        start_process(&procs[i]);
+    print_status();
+
+    /* 5. THE MAIN LOOP - runs until Ctrl+C / SIGTERM */
+    while (!shutdown_requested) {
+        if (child_exited)
+            reap_children(0);             /* collect dead children, decide what next */
+        check_health();                   /* kill children that froze                */
+        check_restarts();                 /* restart WAITING ones whose time came    */
+        if (status_requested) {
+            status_requested = 0;
+            print_status();
+        }
+        /* Sleep 1 second (0% CPU). Any signal wakes us up early,
+         * so a crash is handled right away. */
+        sleep(1);
+    }
+
+    /* 6. Clean exit */
+    shutdown_all();                       /* stop every child           */
+    print_status();                       /* final table                */
     log_msg("Supervisor exited");
-    log_close();
+    fclose(log_file);
+    log_file = NULL;
+    sem_destroy(&log_sem);
     sem_destroy(&health_sem);
-    return 0;                       /* only main() ends the program (rule 3) */
+    return 0;
 }

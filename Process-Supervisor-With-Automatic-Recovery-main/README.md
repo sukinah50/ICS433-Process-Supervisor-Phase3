@@ -42,8 +42,8 @@ Do not compile on Windows - `fork`, `unistd.h` and signals only exist on Linux.
 One C program, one global process table (`procs[]`), one main loop:
 
 ```text
-start_all()  ->  while (!shutdown_requested) {
-                     if (child_exited)     reap_children();   // waitpid loop -> handle_exit()
+start all    ->  while (!shutdown_requested) {
+                     if (child_exited)     reap_children(0);  // waitpid loop -> handle_exit()
                      check_health();                          // kill children that froze (Phase 3)
                      check_restarts();                        // restart WAITING ones whose delay passed
                      if (status_requested) print_status();

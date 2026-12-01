@@ -20,8 +20,8 @@ still holds the dead child's pid (so it can be logged).
 | `WIFSIGNALED` | `exit_code = -1`, `exit_signal = WTERMSIG` | `CRASH name pid=N signal=S` |
 | non-zero exit | `exit_code = WEXITSTATUS`, `exit_signal = 0` | `CRASH name pid=N code=C` |
 
-After an abnormal end: if `can_restart(p)` -> state `WAITING`,
-`restart_at = time(NULL) + get_restart_delay(p)` (Phase 3 backoff: delay, 2x, 4x ... max 30 s),
+After an abnormal end (`schedule_restart_or_fail`): if `restart_count < max_restarts` -> state `WAITING`,
+`restart_at = time(NULL) + delay` (Phase 3 backoff: delay, 2x, 4x ... max 30 s),
 log `WAIT name restart k/max in Ds`;
 otherwise state `FAILED`, log `FAILED name: restart limit reached`.
 

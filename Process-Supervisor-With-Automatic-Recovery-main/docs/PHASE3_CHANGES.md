@@ -25,7 +25,7 @@ could not detect it.
   `pthread_create` after `fork`. It reads the pipe with `read()` (as in Lab 5),
   saves `last_seen = time(NULL)` and logs each line as `[name] message`. When
   the child dies the pipe closes, `read()` returns 0 and the thread ends. The main loop waits
-  for it with `pthread_join` (`wait_reader`).
+  for it with `pthread_join` (in `reap_children`).
 - **Semaphores:**
   - `health_sem` (`main.c`): protects `last_seen`. The thread writes it and
     the main loop reads it.
@@ -40,7 +40,7 @@ Functions used: `pipe`, `dup2`, `close`, `read`, `pthread_create`,
 
 ## 3. Restart backoff (main objective "delays/backoff")
 
-`get_restart_delay()` in `recovery.c` doubles the delay after every restart:
+`schedule_restart_or_fail()` in `recovery.c` doubles the delay after every restart:
 `delay_sec`, 2x, 4x ..., at most `MAX_DELAY` (30 s).
 Example `failer 2 1`: waits 1 s, then 2 s.
 
